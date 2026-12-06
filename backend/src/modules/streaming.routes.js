@@ -1,11 +1,25 @@
 import fs from "node:fs";
 import { Router } from "express";
 import Video from "./video.model.js";
+import { activeStreamsGauge } from "../../metrics.js";
 
 const CHUNK_SIZE = 1024 * 1024;
 const router = Router();
 
 router.get("/:id", async (req, res) => {
+  activeStreamsGauge.inc();
+  let decremented = false;
+  const cleanup = () => {
+    if (!decremented) {
+      decremented = true;
+      activeStreamsGauge.dec(); // 2. Decrement gauge when stream ends
+    }
+  };
+
+  // Listen for normal response finish OR premature client disconnect
+  res.on("finish", cleanup);
+  res.on("close", cleanup);
+
   try {
     const video = await Video.findById(req.params.id);
 
