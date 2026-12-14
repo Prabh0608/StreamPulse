@@ -15,4 +15,4 @@ export const activeStreamsGauge = new client.Gauge({
   name: "streampulse_active_streams",
   help: "Number of active video stream requests in flight",
   registers: [register],
-}); 
+});

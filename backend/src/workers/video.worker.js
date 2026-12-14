@@ -7,12 +7,7 @@ import ffmpegPath from "ffmpeg-static";
 import ffprobeStatic from "ffprobe-static";
 import { Worker } from "bullmq";
 import Video from "../modules/video.model.js";
-
-
-const MAX_SPRITE_COLUMNS = 10;
-const MAX_SPRITE_ROWS = 10;
-const MAX_SPRITE_THUMBNAILS = MAX_SPRITE_COLUMNS * MAX_SPRITE_ROWS;
-const THUMBNAIL_WIDTH = 320;
+import { createVtt, getSpriteConfig } from "./video.worker.utils.js";
 
 const runProcess = (command, args) =>
   new Promise((resolve, reject) => {
@@ -85,148 +80,92 @@ const getVideoMetadata = (filePath) =>
     });
   });
 
-const formatTimestamp = (seconds) => {
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  const remainingSeconds = (seconds % 60).toFixed(3).padStart(6, "0");
+export const processVideoJob = async (
+  job,
+  {
+    runProcessImpl = runProcess,
+    getVideoMetadataImpl = getVideoMetadata,
+    videoModel = Video,
+    fsImpl = fs,
+  } = {},
+) => {
+  const { videoId } = job.data;
+  const inputPath = job.data.filePath;
+  const outputDirectory = path.dirname(inputPath);
+  const outputPath = path.join(outputDirectory, `${videoId}.mp4`);
+  const spritePath = path.join(outputDirectory, `${videoId}-sprite.jpg`);
+  const vttPath = path.join(outputDirectory, `${videoId}.vtt`);
+  const spriteFileName = path.basename(spritePath);
 
-  return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${remainingSeconds}`;
-};
-
-const getSpriteConfig = (duration, sourceWidth, sourceHeight) => {
-  const baseInterval = duration <= 90 ? 2 : duration <= 600 ? 5 : 10;
-  const interval = Math.max(
-    baseInterval,
-    Math.ceil(duration / MAX_SPRITE_THUMBNAILS),
-  );
-  const thumbnailCount = Math.min(
-    MAX_SPRITE_THUMBNAILS,
-    Math.ceil(duration / interval),
-  );
-  const columns = Math.min(
-    MAX_SPRITE_COLUMNS,
-    Math.max(1, Math.ceil(Math.sqrt(thumbnailCount))),
-  );
-  const rows = Math.min(
-    MAX_SPRITE_ROWS,
-    Math.max(1, Math.ceil(thumbnailCount / columns)),
-  );
-  const thumbnailHeight = Math.max(
-    2,
-    Math.ceil(((sourceHeight / sourceWidth) * THUMBNAIL_WIDTH) / 2) * 2,
-  );
-
-  return {
-    interval,
-    columns,
-    rows,
-    thumbnailCount,
-    thumbnailWidth: THUMBNAIL_WIDTH,
-    thumbnailHeight,
-  };
-};
-
-const createVtt = (spriteFileName, duration, config) => {
-  const lines = ["WEBVTT", ""];
-
-  for (let index = 0; index < config.thumbnailCount; index += 1) {
-    const start = index * config.interval;
-    const end = Math.min(start + config.interval, duration);
-    const column = index % config.columns;
-    const row = Math.floor(index / config.columns);
-    const x = column * config.thumbnailWidth;
-    const y = row * config.thumbnailHeight;
-
-    lines.push(
-      `${formatTimestamp(start)} --> ${formatTimestamp(end)}`,
-      `${spriteFileName}#xywh=${x},${y},${config.thumbnailWidth},${config.thumbnailHeight}`,
-      "",
+  try {
+    await videoModel.findOneAndUpdate(
+      { _id: videoId, status: "pending" },
+      { $set: { status: "processing" } },
     );
-  }
 
-  return lines.join("\n");
-};
+    await runProcessImpl(ffmpegPath, [
+      "-y",
+      "-i",
+      inputPath,
+      "-c:v",
+      "libx264",
+      "-preset",
+      "fast",
+      "-crf",
+      "23",
+      "-pix_fmt",
+      "yuv420p",
+      "-c:a",
+      "aac",
+      "-movflags",
+      "+faststart",
+      outputPath,
+    ]);
 
-new Worker(
-  "video-processing",
-  async (job) => {
-    const { videoId } = job.data;
-    const inputPath = job.data.filePath;
-    const outputDirectory = path.dirname(inputPath);
-    const outputPath = path.join(outputDirectory, `${videoId}.mp4`);
-    const spritePath = path.join(outputDirectory, `${videoId}-sprite.jpg`);
-    const vttPath = path.join(outputDirectory, `${videoId}.vtt`);
-    const spriteFileName = path.basename(spritePath);
+    const { duration, sourceWidth, sourceHeight } =
+      await getVideoMetadataImpl(outputPath);
+    const spriteConfig = getSpriteConfig(duration, sourceWidth, sourceHeight);
 
+    await runProcessImpl(ffmpegPath, [
+      "-y",
+      "-i",
+      outputPath,
+      "-vf",
+      `fps=1/${spriteConfig.interval},scale=${spriteConfig.thumbnailWidth}:${spriteConfig.thumbnailHeight},tile=${spriteConfig.columns}x${spriteConfig.rows}`,
+      "-frames:v",
+      "1",
+      spritePath,
+    ]);
+    await fs.writeFile(
+      vttPath,
+      createVtt(spriteFileName, duration, spriteConfig),
+    );
+
+    await videoModel.findByIdAndUpdate(videoId, {
+      videoPath: outputPath,
+      spriteSheetPath: spritePath,
+      vttPath,
+      status: "ready",
+    });
+  } catch (error) {
+    await videoModel.findByIdAndUpdate(videoId, { status: "failed" });
+    throw error;
+  } finally {
     try {
-      await Video.findOneAndUpdate(
-        { _id: videoId, status: "pending" },
-        { $set: { status: "processing" } },
-      );
-
-      await runProcess(ffmpegPath, [
-        "-y",
-        "-i",
-        inputPath,
-        "-c:v",
-        "libx264",
-        "-preset",
-        "fast",
-        "-crf",
-        "23",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-movflags",
-        "+faststart",
-        outputPath,
-      ]);
-
-      const { duration, sourceWidth, sourceHeight } =
-        await getVideoMetadata(outputPath);
-      const spriteConfig = getSpriteConfig(duration, sourceWidth, sourceHeight);
-
-      await runProcess(ffmpegPath, [
-        "-y",
-        "-i",
-        outputPath,
-        "-vf",
-        `fps=1/${spriteConfig.interval},scale=${spriteConfig.thumbnailWidth}:${spriteConfig.thumbnailHeight},tile=${spriteConfig.columns}x${spriteConfig.rows}`,
-        "-frames:v",
-        "1",
-        spritePath,
-      ]);
-      await fs.writeFile(
-        vttPath,
-        createVtt(spriteFileName, duration, spriteConfig),
-      );
-
-      await Video.findByIdAndUpdate(videoId, {
-        videoPath: outputPath,
-        spriteSheetPath: spritePath,
-        vttPath,
-        status: "ready",
-      });
+      await fsImpl.unlink(inputPath);
+      console.log(`Deleted temporary input file: ${inputPath}`);
     } catch (error) {
-      await Video.findByIdAndUpdate(videoId, { status: "failed" });
-      throw error;
-    } finally {
-      try {
-        await fs.unlink(inputPath);
-        console.log(`Deleted temporary input file: ${inputPath}`);
-      } catch (error) {
-        if (error.code !== "ENOENT") {
-          console.error(`Failed to delete input file ${inputPath}:`, error);
-        }
+      if (error.code !== "ENOENT") {
+        console.error(`Failed to delete input file ${inputPath}:`, error);
       }
     }
+  }
+};
+
+new Worker("video-processing", async (job) => processVideoJob(job), {
+  connection: {
+    host: "localhost",
+    port: 6379,
+    maxRetriesPerRequest: null,
   },
-  {
-    connection: {
-      host: "localhost",
-      port: 6379,
-      maxRetriesPerRequest: null,
-    },
-  },
-);
+});

@@ -2,8 +2,7 @@ import fs from "node:fs";
 import { Router } from "express";
 import Video from "./video.model.js";
 import { activeStreamsGauge } from "../../metrics.js";
-
-const CHUNK_SIZE = 1024 * 1024;
+import { parseRange } from "./streaming.utils.js";
 const router = Router();
 
 router.get("/:id", async (req, res) => {
@@ -34,31 +33,11 @@ router.get("/:id", async (req, res) => {
       return res.status(416).set("Content-Range", `bytes */${fileSize}`).end();
     }
 
-    const [rangeStart, rangeEnd] = range.replace(/bytes=/, "").split("-");
-    let start;
-    let end;
-
-    if (rangeStart === "") {
-      const suffixLength = Number.parseInt(rangeEnd, 10);
-      start = Math.max(fileSize - suffixLength, 0);
-      end = fileSize - 1;
-    } else {
-      start = Number.parseInt(rangeStart, 10);
-      end = rangeEnd
-        ? Number.parseInt(rangeEnd, 10)
-        : Math.min(start + CHUNK_SIZE - 1, fileSize - 1);
-      end = Math.min(end, start + CHUNK_SIZE - 1, fileSize - 1);
-    }
-
-    if (
-      !Number.isInteger(start) ||
-      !Number.isInteger(end) ||
-      start < 0 ||
-      start >= fileSize ||
-      end < start
-    ) {
+    const parsedRange = parseRange(range, fileSize);
+    if (!parsedRange) {
       return res.status(416).set("Content-Range", `bytes */${fileSize}`).end();
     }
+    const { start, end } = parsedRange;
 
     const contentLength = end - start + 1;
 
